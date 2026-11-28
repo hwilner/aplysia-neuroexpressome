@@ -272,3 +272,133 @@ class T5Test(unittest.TestCase):
         poisson_phi = pes.fit_poisson_glm(counts, families, taxon).pearson_phi
         self.assertAlmostEqual(result.pearson_phi, poisson_phi, places=12)
         self.assertGreater(result.pearson_phi, pes.OVERDISPERSION_PHI_THRESHOLD)
+
+
+class HypergeometricSfTest(unittest.TestCase):
+    """The T6 per-term upper tail."""
+
+    def test_hand_computed(self):
+        # N=20, K=5, n=4, k=3: P[X>=3] = (C(5,3)C(15,1) + C(5,4)C(15,0))
+        # / C(20,4) = (150 + 5) / 4845, computed by hand.
+        self.assertAlmostEqual(pes.hypergeometric_sf(3, 5, 4, 20), 155 / 4845, places=15)
+
+    def test_k_at_or_below_minimum_is_one(self):
+        # With n=30 drawn from N=500 with K=50, at least max(0, n-(N-K))
+        # = 0 hits are guaranteed, and k <= 0 must give p = 1.
+        self.assertEqual(pes.hypergeometric_sf(0, 50, 30, 500), 1.0)
+
+    def test_top_cell_is_a_single_term(self):
+        # P[X = 8] alone for N=250, K=25, n=25: C(25,8)C(225,17)/C(250,25).
+        got = pes.hypergeometric_sf(8, 25, 25, 250)
+        self.assertAlmostEqual(got, 0.0011269978159009829, places=15)
+        self.assertLess(got, 0.002)
+
+    def test_cross_checked_values(self):
+        # scipy.stats.hypergeom.sf at authoring.
+        self.assertAlmostEqual(
+            pes.hypergeometric_sf(12, 200, 400, 20000), 0.0007284113209637134, places=15
+        )
+
+    def test_genome_scale_does_not_overflow(self):
+        p = pes.hypergeometric_sf(60, 2000, 500, 30000)
+        self.assertGreaterEqual(p, 0.0)
+        self.assertLessEqual(p, 1.0)
+
+
+class T6Test(unittest.TestCase):
+    """T6: the enrichment family against the tested universe."""
+
+    def test_end_to_end_cross_checked(self):
+        result = pes.t6_enrichment(
+            30, 500, [("GO:0001", 5, 50), ("GO:0002", 8, 25), ("GO:0003", 0, 10)]
+        )
+        self.assertEqual(result.n_terms_tested, 3)
+        self.assertEqual(result.n_terms_dropped, 0)
+        self.assertEqual(result.background_size, 500)
+        self.assertEqual(result.query_size, 30)
+        go1, go2, go3 = result.terms
+        self.assertAlmostEqual(go1.p_value, 0.16958010295929463, places=15)
+        self.assertAlmostEqual(go1.q_value, 0.25437015443894195, places=12)
+        self.assertAlmostEqual(go1.enrichment_ratio, (5 / 30) / (50 / 500), places=12)
+        self.assertAlmostEqual(go2.p_value, 3.443690455476921e-05, places=15)
+        self.assertAlmostEqual(go2.q_value, 0.00010331071366430762, places=12)
+        self.assertEqual(go3.p_value, 1.0)
+        self.assertEqual(go3.enrichment_ratio, 0.0)
+        for row in result.terms:
+            self.assertEqual(row.N, 500)  # the background travels with the row
+
+    def test_terms_absent_from_background_are_dropped_and_counted(self):
+        result = pes.t6_enrichment(10, 100, [("present", 3, 20), ("absent", 0, 0)])
+        self.assertEqual(result.n_terms_tested, 1)
+        self.assertEqual(result.n_terms_dropped, 1)
+        self.assertEqual([r.term for r in result.terms], ["present"])
+
+    def test_input_contract(self):
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(0, 100, [("t", 0, 5)])  # empty query
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(200, 100, [("t", 0, 5)])  # query > universe
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(10, 100, [("t", 0, 5), ("t", 1, 6)])  # duplicate
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(10, 100, [("t", 11, 50)])  # k > n
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(10, 100, [("t", 5, 101)])  # K > N
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(10, 100, [("t", 6, 5)])  # k > K
+        with self.assertRaises(ValueError):
+            pes.t6_enrichment(10, 100, [("t", -1, 5)])  # negative
+
+
+class T7Test(unittest.TestCase):
+    """T7: Fisher retention tables with the descriptive fallback."""
+
+    def test_end_to_end_cross_checked(self):
+        # scipy.stats.fisher_exact at authoring; BH across the family.
+        result = pes.t7_ortholog_retention(
+            [("Biomphalaria", 40, 10, 8, 42), ("Lottia", 30, 20, 5, 45)]
+        )
+        biom, lottia = result
+        self.assertFalse(biom.descriptive_only)
+        self.assertAlmostEqual(biom.p_value, 1.2389615833823627e-10, places=20)
+        self.assertAlmostEqual(biom.q_value, 2.4779231667647254e-10, places=20)
+        self.assertAlmostEqual(biom.odds_ratio, 21.0, places=12)
+        self.assertAlmostEqual(lottia.p_value, 1.9583116674480816e-07, places=20)
+        self.assertAlmostEqual(lottia.q_value, 1.9583116674480816e-07, places=20)
+
+    def test_expected_counts_are_reported(self):
+        result = pes.t7_ortholog_retention([("ref", 40, 10, 8, 42)])
+        self.assertEqual(result[0].expected, [[24.0, 26.0], [24.0, 26.0]])
+
+    def test_zero_margin_takes_the_descriptive_fallback(self):
+        result = pes.t7_ortholog_retention([("empty-row", 0, 0, 5, 95)])
+        row = result[0]
+        self.assertTrue(row.descriptive_only)
+        self.assertIsNone(row.p_value)
+        self.assertIsNone(row.q_value)
+        self.assertIsNone(row.odds_ratio)
+
+    def test_descriptive_tables_are_excluded_from_the_bh_family(self):
+        result = pes.t7_ortholog_retention(
+            [("tested-a", 40, 10, 8, 42), ("empty", 0, 0, 5, 95), ("tested-b", 30, 20, 5, 45)]
+        )
+        self.assertEqual(result[1].descriptive_only, True)
+        # The family has two tested members: the smaller p gets q = 2p.
+        self.assertAlmostEqual(result[0].q_value, 2 * result[0].p_value, places=20)
+        self.assertAlmostEqual(result[2].q_value, result[2].p_value, places=20)
+
+    def test_all_descriptive_family_is_reported_not_crash(self):
+        result = pes.t7_ortholog_retention([("a", 0, 0, 0, 10), ("b", 3, 0, 0, 0)])
+        self.assertTrue(all(r.descriptive_only for r in result))
+
+    def test_input_contract(self):
+        with self.assertRaises(ValueError):
+            pes.t7_ortholog_retention([])  # empty family
+        with self.assertRaises(ValueError):
+            pes.t7_ortholog_retention([("r", -1, 0, 0, 10)])  # negative cell
+        with self.assertRaises(ValueError):
+            pes.t7_ortholog_retention([("r", 1, 0, 0, 10), ("r", 2, 0, 0, 8)])  # duplicate
+
+
+if __name__ == "__main__":
+    unittest.main()
